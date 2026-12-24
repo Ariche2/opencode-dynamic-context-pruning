@@ -21,7 +21,8 @@
         "./tui": {
             "types": "./dist/tui.d.ts",
             "import": "./tui.tsx"
-        }
+        },
+        "./gui-experimental": "./gui/plugin.toml"
     },
     "scripts": {
         "clean": "rm -rf dist",
@@ -90,6 +91,7 @@
     "files": [
         "dist/",
         "lib/",
+        "gui/",
         "server.js",
         "tui.tsx",
         "README.md",

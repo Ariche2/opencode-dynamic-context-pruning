@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-dcp"
+name = "DCP"
+version = "3.2.2"
+contract = "1.22"
+entry = "init.ts"
+description = "Dynamic Context Pruning panel: context usage, savings stats, and manual mode"
+capabilities = ["server-rpc"]

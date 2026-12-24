@@ -56,6 +56,26 @@ function buildDetailedMessage(
 const TOAST_BODY_MAX_LINES = 12
 const TOAST_SUMMARY_MAX_CHARS = 600
 
+// Builds a showToast body, attaching the V2-only `kind`/`sessionID` fields
+// only for the in-process V2 stub client (marked `__dcpV2Notifications` in
+// lib/v2/index.ts, which reads them to tag the RPC notification so GUI
+// clients can tell frequent prune batches from compression completions).
+// The real V1 SDK client's TuiShowToast body type
+// ({title?, message, variant, duration?} in both @opencode-ai/sdk v1 and v2
+// generated types) has no such fields, so they must never reach it: with
+// any other client the body returned here is exactly the pre-existing one.
+function notificationBody(
+    client: any,
+    body: { title: string; message: string; variant: string; duration: number },
+    kind: "prune" | "compress",
+    sessionID: string,
+): Record<string, unknown> {
+    if (client?.__dcpV2Notifications === true) {
+        return { ...body, kind, sessionID }
+    }
+    return body
+}
+
 function truncateToastBody(body: string, maxLines: number = TOAST_BODY_MAX_LINES): string {
     const lines = body.split("\n")
     if (lines.length <= maxLines) {
@@ -121,12 +141,17 @@ export async function sendUnifiedNotification(
             config.pruneNotification === "minimal" ? toastMessage : truncateToastBody(toastMessage)
 
         await client.tui.showToast({
-            body: {
-                title: "DCP: Compress Notification",
-                message: toastMessage,
-                variant: "info",
-                duration: 5000,
-            },
+            body: notificationBody(
+                client,
+                {
+                    title: "DCP: Compress Notification",
+                    message: toastMessage,
+                    variant: "info",
+                    duration: 5000,
+                },
+                "prune",
+                sessionId,
+            ),
         })
         return true
     }
@@ -291,12 +316,17 @@ export async function sendCompressNotification(
             config.pruneNotification === "minimal" ? toastMessage : truncateToastBody(toastMessage)
 
         await client.tui.showToast({
-            body: {
-                title: "DCP: Compress Notification",
-                message: toastMessage,
-                variant: "info",
-                duration: 5000,
-            },
+            body: notificationBody(
+                client,
+                {
+                    title: "DCP: Compress Notification",
+                    message: toastMessage,
+                    variant: "info",
+                    duration: 5000,
+                },
+                "compress",
+                sessionId,
+            ),
         })
         return true
     }

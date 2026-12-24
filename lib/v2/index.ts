@@ -40,6 +40,33 @@ export async function report(logger: Logger, text: string, sessionID?: string) {
     logger.debug("V2 report (display pending)", { sessionID, text })
 }
 
+export interface DcpNotification {
+    title: string
+    message: string
+    variant: "default" | "info" | "success" | "error" | "warning"
+    sessionID?: string
+    kind?: "prune" | "compress"
+}
+
+// Set once the `dcp` RPC is registered in setup(); cleared on teardown.
+// Toast-type notifications are emitted on the RPC `notification` event so GUI
+// clients can show them as toasts. In-chat (ignored-message) reports routed
+// through `report()`/`session.prompt` deliberately do not emit: they were
+// never toasts, and emitting them would duplicate the V1 in-chat behaviour as
+// GUI toasts.
+let emitNotification: ((notification: DcpNotification) => Promise<void>) | undefined
+
+// Last GUI context-refresh emit per session (see the context hook): the
+// pill re-seeds from snapshots, and model requests can fire several times
+// per turn, so emits are throttled to match the GUI pill throttle.
+const lastContextRefreshAt = new Map<string, number>()
+
+function notificationVariant(value: unknown): DcpNotification["variant"] {
+    return value === "default" || value === "success" || value === "error" || value === "warning"
+        ? value
+        : "info"
+}
+
 export async function setup(ctx: Plugin.Context) {
     const warnings = {
         tui: {
@@ -92,7 +119,12 @@ export async function setup(ctx: Plugin.Context) {
         return pending
     }
 
+    // Marker checked by lib/ui/notification.ts: only this in-process stub
+    // understands the V2-only `kind`/`sessionID` toast-body fields below.
+    // The real V1 SDK client's showToast body type has no such fields, so
+    // notification.ts must not send them there (see notificationBody()).
     const client = {
+        __dcpV2Notifications: true,
         session: {
             get: async ({ path }: { path: { id: string } }) => ({
                 data: await ctx.session.get({ sessionID: path.id }),
@@ -111,8 +143,34 @@ export async function setup(ctx: Plugin.Context) {
                 report(logger, input.body.parts.map((part) => part.text).join("\n"), input.path.id),
         },
         tui: {
-            showToast: async (input: { body: { message: string } }) =>
-                report(logger, input.body.message),
+            showToast: async (input: {
+                body: {
+                    title?: string
+                    message: string
+                    variant?: string
+                    duration?: number
+                    // V2-only fields, attached by lib/ui/notification.ts only
+                    // when the client carries the __dcpV2Notifications marker.
+                    kind?: string
+                    sessionID?: string
+                }
+            }) => {
+                await report(logger, input.body.message)
+                if (emitNotification)
+                    await emitNotification({
+                        title: input.body.title ?? "DCP",
+                        message: input.body.message,
+                        variant: notificationVariant(input.body.variant),
+                        sessionID:
+                            typeof input.body.sessionID === "string" && input.body.sessionID
+                                ? input.body.sessionID
+                                : undefined,
+                        kind:
+                            input.body.kind === "prune" || input.body.kind === "compress"
+                                ? input.body.kind
+                                : undefined,
+                    }).catch(() => {})
+            },
         },
     }
 
@@ -196,7 +254,15 @@ export async function setup(ctx: Plugin.Context) {
     await sockets.hook("experimental.ws.receive", (event) => {
         event.frame = cleanResponsesEvent(event.frame)
     })
-    for (const kind of ["context", "compaction"] as const)
+    // `generate` (session.generate: /btw aside calls, warming) must get the
+    // same projection/pruning as `context` — without it those requests send
+    // the raw unpruned transcript and can overflow the model window on
+    // sessions whose pruned view fits comfortably (upstream issue #685).
+    // The caller-visible injections below (message IDs, manual-trigger
+    // consumption, DCP system prompt) stay gated to `context`: they mutate
+    // or consume state for the main agent loop and must not run on
+    // transient, tool-free, or summarizer calls.
+    for (const kind of ["context", "compaction", "generate"] as const)
         await ctx.session.hook(kind, (event) =>
             serial(event.sessionID, async () => {
                 const { state, entries, session, messages } = await load(
@@ -242,28 +308,54 @@ export async function setup(ctx: Plugin.Context) {
                     priorities,
                     kind === "context",
                 )
-                injectMessageIds(state, config, view.messages, priorities)
-                applyPendingManualTrigger(state, view.messages, logger)
+                if (kind === "context") {
+                    injectMessageIds(state, config, view.messages, priorities)
+                    applyPendingManualTrigger(state, view.messages, logger)
+                }
                 event.messages = view.restore()
-                const system = { system: event.system.map((part) => part.text) }
-                await createSystemPromptHandler(
-                    state,
-                    logger,
-                    config,
-                    prompts,
-                )(
-                    {
-                        sessionID: event.sessionID,
-                        model: { limit: { context: state.modelContextLimit ?? 0 } },
-                    },
-                    system,
-                )
-                event.system = system.system.map((text, index) => ({
-                    ...event.system[index],
-                    type: "text",
-                    text,
-                }))
+                if (kind === "context") {
+                    const system = { system: event.system.map((part) => part.text) }
+                    await createSystemPromptHandler(
+                        state,
+                        logger,
+                        config,
+                        prompts,
+                    )(
+                        {
+                            sessionID: event.sessionID,
+                            model: { limit: { context: state.modelContextLimit ?? 0 } },
+                        },
+                        system,
+                    )
+                    event.system = system.system.map((text, index) => ({
+                        ...event.system[index],
+                        type: "text",
+                        text,
+                    }))
+                }
                 await logger.saveContext(event.sessionID, view.messages)
+                if (kind === "context" && emitNotification) {
+                    // Prune batches never reach GUI clients as notifications
+                    // in the default config (sendUnifiedNotification has no
+                    // callers, and chat-type notifications bypass the RPC
+                    // event), so the GUI pill would otherwise show its seed
+                    // snapshot forever. Emit a silent prune-kind refresh
+                    // signal after every real turn; the GUI shows no toast
+                    // for prune-kind events, it just re-seeds the pill (and
+                    // the open panel). Throttled per session, fire-and-forget
+                    // so a slow/broken emit never delays the model request.
+                    const now = Date.now()
+                    if (now - (lastContextRefreshAt.get(event.sessionID) ?? 0) >= 5000) {
+                        lastContextRefreshAt.set(event.sessionID, now)
+                        void emitNotification({
+                            title: "DCP",
+                            message: "Context updated",
+                            variant: "info",
+                            sessionID: event.sessionID,
+                            kind: "prune",
+                        }).catch(() => {})
+                    }
+                }
             }),
         )
 
@@ -331,65 +423,89 @@ export async function setup(ctx: Plugin.Context) {
             }),
         )
     }
+    // Shared by the server `dcp`/`dcp-compress` commands below and the RPC
+    // `command` method (used by GUI clients, which have no session-command
+    // API). `delivery` is omitted for RPC calls, which the prompt API treats
+    // as unset.
+    async function runCommand(
+        name: "dcp" | "dcp-compress",
+        sessionID: string,
+        text: string,
+        delivery?: "steer" | "queue",
+    ) {
+        const prompt = await serial(sessionID, async () => {
+            const { state } = await load(sessionID)
+            const permission = state.compressPermission ?? config.compress.permission
+            if (name === "dcp-compress" || text.trim().split(/\s+/)[0] === "compress")
+                allowed(state)
+            const output = { parts: [] }
+            await createCommandExecuteHandler(
+                client,
+                state,
+                logger,
+                config,
+                ctx.location.directory,
+                { global: { compress: permission }, agents: {} },
+            )(
+                {
+                    command: name,
+                    sessionID,
+                    arguments: text,
+                },
+                output,
+            )
+            state.compressPermission = permission
+            const pending = state.pendingManualTrigger
+            if (!pending) return
+            allowed(state)
+            state.pendingManualTrigger = null
+            return pending.prompt
+        })
+        if (prompt)
+            await ctx.session.prompt({
+                sessionID,
+                text: prompt,
+                delivery,
+            })
+    }
     if (config.commands.enabled)
         await ctx.command.transform((editor) => {
-            for (const name of ["dcp", "dcp-compress"])
+            for (const name of ["dcp", "dcp-compress"] as const)
                 editor.add({
                     name,
                     description: name === "dcp" ? "DCP commands" : "Trigger DCP manual compression",
-                    execute: async (invocation) => {
-                        const prompt = await serial(invocation.sessionID, async () => {
-                            const { state } = await load(invocation.sessionID)
-                            const permission =
-                                state.compressPermission ?? config.compress.permission
-                            if (
-                                name === "dcp-compress" ||
-                                invocation.prompt.text.trim().split(/\s+/)[0] === "compress"
-                            )
-                                allowed(state)
-                            const output = { parts: [] }
-                            await createCommandExecuteHandler(
-                                client,
-                                state,
-                                logger,
-                                config,
-                                ctx.location.directory,
-                                { global: { compress: permission }, agents: {} },
-                            )(
-                                {
-                                    command: name,
-                                    sessionID: invocation.sessionID,
-                                    arguments: invocation.prompt.text,
-                                },
-                                output,
-                            )
-                            state.compressPermission = permission
-                            const pending = state.pendingManualTrigger
-                            if (!pending) return
-                            allowed(state)
-                            state.pendingManualTrigger = null
-                            return pending.prompt
-                        })
-                        if (prompt)
-                            await ctx.session.prompt({
-                                sessionID: invocation.sessionID,
-                                text: prompt,
-                                delivery: invocation.delivery,
-                            })
-                    },
+                    execute: async (invocation) =>
+                        runCommand(
+                            name,
+                            invocation.sessionID,
+                            invocation.prompt.text,
+                            invocation.delivery,
+                        ),
                 })
         })
-    await ctx.rpc.register(rpc, {
+    const registration = await ctx.rpc.register(rpc, {
         status: async () => ({ enabled: config.commands.enabled }),
         snapshot: ({ sessionID }) =>
             serial(sessionID, async () => {
-                const { state, messages } = await load(sessionID)
+                const { state, messages, session } = await load(sessionID)
                 syncCompressionBlocks(state, logger, messages)
+                // state.modelContextLimit alone is not reliable here: load()
+                // never sets it (only the context/compaction hooks do, from
+                // the turn's model), so a snapshot for a session that has not
+                // run a turn since startup/plugin reload would read a stale
+                // or undefined limit. Prefer the session's selected model
+                // looked up in the same catalog `limits` map the hooks use;
+                // fall back to the hook-cached value, else null (unknown).
+                const sessionLimit = session.model
+                    ? limits.get(`${session.model.providerID}/${session.model.id}`)
+                    : undefined
+                const contextLimit = sessionLimit ?? state.modelContextLimit
                 return {
                     manualMode: !!state.manualMode,
                     canCompress:
                         state.compressPermission !== "deny" &&
                         (!state.isSubAgent || config.experimental.allowSubAgents),
+                    contextLimit: contextLimit && contextLimit > 0 ? contextLimit : null,
                     context: analyzeContextTokens(state, messages),
                     stats: await buildStatsReport(state, logger),
                 }
@@ -401,9 +517,19 @@ export async function setup(ctx: Plugin.Context) {
                 await saveSessionState(state, logger)
                 return {}
             }),
+        command: async ({ sessionID, text }) => {
+            if (!config.commands.enabled) throw new Error("DCP commands are disabled")
+            await runCommand("dcp", sessionID, text)
+            return {}
+        },
     })
+    emitNotification = async (notification) => {
+        await registration.events.emit("notification", notification)
+    }
     logger.info("DCP V2 initialized")
     return () => {
+        emitNotification = undefined
+        lastContextRefreshAt.clear()
         sessions.clear()
         limits.clear()
     }
